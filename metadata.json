@@ -1,0 +1,6 @@
+{
+  "name": "AlphaPost",
+  "description": "Free all-in-one social media auto-posting, AI video reel maker, Alpha Blogging, carousel generator, and creator community platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

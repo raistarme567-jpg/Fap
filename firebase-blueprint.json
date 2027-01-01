@@ -1,0 +1,264 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private owner-only user account record containing PII such as email.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "createdAt", "updatedAt"]
+    },
+    "PublicProfile": {
+      "title": "PublicProfile",
+      "description": "Public creator profile displayed in The Alpha Lounge without exposing PII.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "handle": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "handle", "createdAt"]
+    },
+    "ConnectedAccount": {
+      "title": "ConnectedAccount",
+      "description": "A user-connected social media network, blog automation endpoint, or app store profile.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "platform": {
+          "type": "string",
+          "enum": [
+            "facebook",
+            "instagram",
+            "tiktok",
+            "youtube",
+            "pinterest",
+            "x",
+            "threads",
+            "telegram",
+            "bluesky",
+            "dailymotion",
+            "wordpress",
+            "blogger",
+            "fathom",
+            "phishum",
+            "gamemaker",
+            "uptodown",
+            "unity",
+            "itchio",
+            "amazonStore",
+            "unreal",
+            "gamejolt",
+            "apkpure",
+            "aptoide",
+            "samsungStore",
+            "huaweiStore",
+            "indusStore",
+            "xiaomiStore",
+            "githubReleases"
+          ]
+        },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "handle": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "externalId": { "type": "string", "maxLength": 120 },
+        "accountType": { "type": "string", "maxLength": 60 },
+        "enabled": { "type": "boolean" },
+        "autoSync": { "type": "boolean" },
+        "feedUrl": { "type": "string", "maxLength": 500 },
+        "studioName": { "type": "string", "maxLength": 120 },
+        "keyHint": { "type": "string", "maxLength": 80 },
+        "clientIdHint": { "type": "string", "maxLength": 80 },
+        "hasAuthToken": { "type": "boolean" },
+        "oauthLinked": { "type": "boolean" },
+        "connected": { "type": "boolean" },
+        "isRealVerified": { "type": "boolean" },
+        "authMode": { "type": "string", "enum": ["google_direct", "direct", "manual"] },
+        "googleEmail": { "type": "string", "maxLength": 200 },
+        "verifiedProfileUrl": { "type": "string", "maxLength": 500 },
+        "profileBio": { "type": "string", "maxLength": 400 },
+        "lastVerifiedAt": { "type": "string", "maxLength": 80 },
+        "photoURL": { "type": "string", "maxLength": 600 },
+        "connectionStatus": { "type": "string", "enum": ["Created", "Connected", "Connected - Live", "Not Available"] },
+        "applicationUrl": { "type": "string", "maxLength": 500 },
+        "verificationStatus": {
+          "type": "string",
+          "enum": ["pending_verification", "verifying_origin_api", "verified_connected", "failed"]
+        },
+        "verificationJobId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "platform", "displayName", "handle", "enabled", "autoSync", "createdAt", "updatedAt"]
+    },
+    "SocialPost": {
+      "title": "SocialPost",
+      "description": "Cross-posted or scheduled social media item with per-channel delivery results.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "content": { "type": "string", "minLength": 1, "maxLength": 5000 },
+        "mediaUrl": { "type": "string", "maxLength": 600 },
+        "targetPlatforms": { "type": "array" },
+        "targetAccountIds": { "type": "array" },
+        "status": {
+          "type": "string",
+          "enum": ["draft", "scheduled", "published", "failed"]
+        },
+        "scheduledFor": { "type": "string", "maxLength": 80 },
+        "sourceTool": { "type": "string", "maxLength": 60 },
+        "deliveries": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "content",
+        "targetPlatforms",
+        "targetAccountIds",
+        "status",
+        "deliveries",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CreatorArtifact": {
+      "title": "CreatorArtifact",
+      "description": "Saved AI video scripts, SEO blog posts, news summaries, carousels, and SEO audits.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "type": { "type": "string", "enum": ["video", "blog", "news", "carousel", "seo"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "summary": { "type": "string", "maxLength": 600 },
+        "payload": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "type", "title", "summary", "payload", "createdAt", "updatedAt"]
+    },
+    "LoungePost": {
+      "title": "LoungePost",
+      "description": "Public discussion post inside The Alpha Lounge creator community.",
+      "type": "object",
+      "properties": {
+        "authorId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "authorPhoto": { "type": "string", "maxLength": 500 },
+        "category": { "type": "string", "enum": ["Automation", "Blogging", "AI Video", "Monetization", "Help"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "body": { "type": "string", "minLength": 1, "maxLength": 4000 },
+        "likesCount": { "type": "number" },
+        "commentsCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authorId", "authorName", "category", "title", "body", "likesCount", "commentsCount", "createdAt", "updatedAt"]
+    },
+    "LoungeLike": {
+      "title": "LoungeLike",
+      "description": "Per-user upvote marker on a Lounge post.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "createdAt"]
+    },
+    "LoungeComment": {
+      "title": "LoungeComment",
+      "description": "Reply comment on a Lounge post.",
+      "type": "object",
+      "properties": {
+        "authorId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "authorPhoto": { "type": "string", "maxLength": 500 },
+        "body": { "type": "string", "minLength": 1, "maxLength": 1500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authorId", "authorName", "body", "createdAt"]
+    },
+    "SupportLog": {
+      "title": "SupportLog",
+      "description": "Private AI Support Assistant Q&A record for troubleshooting.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "question": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "hasImage": { "type": "boolean" },
+        "answer": { "type": "string", "minLength": 1, "maxLength": 6000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "question", "hasImage", "answer", "createdAt"]
+    },
+    "LearnGuide": {
+      "title": "LearnGuide",
+      "description": "Public tutorial card or YouTube video entry managed by Admin inside the Learn tab.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "url": { "type": "string", "minLength": 8, "maxLength": 500 },
+        "topic": {
+          "type": "string",
+          "enum": ["Getting Started", "Auto Posting", "AI Video", "Blogging", "YouTube Channel"]
+        },
+        "description": { "type": "string", "minLength": 1, "maxLength": 800 },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "url", "topic", "description", "createdBy", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user account profiles with PII restricted to owner and admin."
+    },
+    "/publicProfiles/{userId}": {
+      "schema": { "$ref": "#/entities/PublicProfile" },
+      "description": "Public creator profiles visible across The Alpha Lounge."
+    },
+    "/accounts/{accountId}": {
+      "schema": { "$ref": "#/entities/ConnectedAccount" },
+      "description": "User-connected social media and blog automation accounts."
+    },
+    "/posts/{postId}": {
+      "schema": { "$ref": "#/entities/SocialPost" },
+      "description": "User-created cross-posts, schedules, and delivery logs."
+    },
+    "/creations/{creationId}": {
+      "schema": { "$ref": "#/entities/CreatorArtifact" },
+      "description": "Saved AI video scripts, SEO blog articles, carousels, and SEO audits."
+    },
+    "/loungePosts/{loungePostId}": {
+      "schema": { "$ref": "#/entities/LoungePost" },
+      "description": "Community posts inside The Alpha Lounge."
+    },
+    "/loungePosts/{loungePostId}/likes/{userId}": {
+      "schema": { "$ref": "#/entities/LoungeLike" },
+      "description": "Per-user upvote records for Lounge posts."
+    },
+    "/loungePosts/{loungePostId}/comments/{commentId}": {
+      "schema": { "$ref": "#/entities/LoungeComment" },
+      "description": "Replies on Lounge posts."
+    },
+    "/supportTickets/{ticketId}": {
+      "schema": { "$ref": "#/entities/SupportLog" },
+      "description": "Private AI Support Assistant history per user."
+    },
+    "/learnGuides/{guideId}": {
+      "schema": { "$ref": "#/entities/LearnGuide" },
+      "description": "Public tutorials and YouTube channel links managed by admins."
+    }
+  }
+}

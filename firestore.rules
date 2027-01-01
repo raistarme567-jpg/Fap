@@ -1,0 +1,426 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Shared hardened helper primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'loversfreefire12244@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidOptionalBool(data, field) {
+      return !(field in data) || data[field] is bool;
+    }
+
+    function isValidOptionalEnum(data, field, allowed) {
+      return !(field in data) || (data[field] is string && data[field] in allowed);
+    }
+
+    function isValidPlatform(p) {
+      return p in [
+        'facebook', 'instagram', 'tiktok', 'youtube', 'pinterest',
+        'x', 'threads', 'telegram', 'bluesky', 'dailymotion',
+        'wordpress', 'blogger', 'fathom', 'phishum', 'gamemaker', 'uptodown',
+        'unity', 'itchio', 'amazonStore', 'unreal', 'gamejolt',
+        'apkpure', 'aptoide', 'samsungStore', 'huaweiStore',
+        'indusStore', 'xiaomiStore', 'githubReleases'
+      ];
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'createdAt', 'updatedAt'])
+        && data.uid == request.auth.uid
+        && isValidString(data.email, 3, 200)
+        && isValidString(data.displayName, 1, 100)
+        && isValidOptionalString(data, 'photoURL', 500)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPublicProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'handle', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'handle', 'photoURL', 'createdAt'])
+        && data.uid == request.auth.uid
+        && isValidString(data.displayName, 1, 100)
+        && isValidString(data.handle, 1, 60)
+        && isValidOptionalString(data, 'photoURL', 500)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAccount(data) {
+      return data.keys().hasAll(['ownerId', 'platform', 'displayName', 'handle', 'enabled', 'autoSync', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'platform', 'displayName', 'handle', 'externalId',
+          'accountType', 'enabled', 'autoSync', 'feedUrl', 'studioName',
+          'keyHint', 'clientIdHint', 'hasAuthToken', 'oauthLinked',
+          'connected', 'isRealVerified', 'authMode', 'googleEmail',
+          'verifiedProfileUrl', 'profileBio', 'lastVerifiedAt',
+          'photoURL', 'connectionStatus', 'applicationUrl',
+          'verificationStatus', 'verificationJobId', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId == request.auth.uid
+        && isValidPlatform(data.platform)
+        && isValidString(data.displayName, 1, 100)
+        && isValidString(data.handle, 1, 200)
+        && isValidOptionalString(data, 'externalId', 120)
+        && isValidOptionalString(data, 'accountType', 60)
+        && data.enabled is bool
+        && data.autoSync is bool
+        && isValidOptionalString(data, 'feedUrl', 500)
+        && isValidOptionalString(data, 'studioName', 120)
+        && isValidOptionalString(data, 'keyHint', 80)
+        && isValidOptionalString(data, 'clientIdHint', 80)
+        && isValidOptionalBool(data, 'hasAuthToken')
+        && isValidOptionalBool(data, 'oauthLinked')
+        && isValidOptionalBool(data, 'connected')
+        && isValidOptionalBool(data, 'isRealVerified')
+        && isValidOptionalEnum(data, 'authMode', ['google_direct', 'direct', 'manual'])
+        && isValidOptionalString(data, 'googleEmail', 200)
+        && isValidOptionalString(data, 'verifiedProfileUrl', 500)
+        && isValidOptionalString(data, 'profileBio', 400)
+        && isValidOptionalString(data, 'lastVerifiedAt', 80)
+        && isValidOptionalString(data, 'photoURL', 600)
+        && isValidOptionalEnum(data, 'connectionStatus', ['Created', 'Connected', 'Connected - Live', 'Not Available'])
+        && isValidOptionalString(data, 'applicationUrl', 500)
+        && isValidOptionalEnum(data, 'verificationStatus', ['pending_verification', 'verifying_origin_api', 'verified_connected', 'failed'])
+        && isValidOptionalString(data, 'verificationJobId', 128)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSocialPost(data) {
+      return data.keys().hasAll(['ownerId', 'title', 'content', 'targetPlatforms', 'targetAccountIds', 'status', 'deliveries', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'title', 'content', 'mediaUrl', 'targetPlatforms', 'targetAccountIds', 'status', 'scheduledFor', 'sourceTool', 'deliveries', 'createdAt', 'updatedAt'])
+        && data.ownerId == request.auth.uid
+        && isValidString(data.title, 1, 160)
+        && isValidString(data.content, 1, 5000)
+        && isValidOptionalString(data, 'mediaUrl', 600)
+        && data.targetPlatforms is list && data.targetPlatforms.size() <= 12 && (data.targetPlatforms.size() == 0 || data.targetPlatforms[0] is string)
+        && data.targetAccountIds is list && data.targetAccountIds.size() <= 36 && (data.targetAccountIds.size() == 0 || data.targetAccountIds[0] is string)
+        && data.status in ['draft', 'scheduled', 'published', 'failed']
+        && isValidOptionalString(data, 'scheduledFor', 80)
+        && isValidOptionalString(data, 'sourceTool', 60)
+        && data.deliveries is list && data.deliveries.size() <= 36 && (data.deliveries.size() == 0 || data.deliveries[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCreation(data) {
+      return data.keys().hasAll(['ownerId', 'type', 'title', 'summary', 'payload', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'type', 'title', 'summary', 'payload', 'createdAt', 'updatedAt'])
+        && data.ownerId == request.auth.uid
+        && data.type in ['video', 'blog', 'news', 'carousel', 'seo']
+        && isValidString(data.title, 1, 200)
+        && isValidString(data.summary, 1, 600)
+        && data.payload is map
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLoungePost(data) {
+      return data.keys().hasAll(['authorId', 'authorName', 'category', 'title', 'body', 'likesCount', 'commentsCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['authorId', 'authorName', 'authorPhoto', 'category', 'title', 'body', 'likesCount', 'commentsCount', 'createdAt', 'updatedAt'])
+        && data.authorId == request.auth.uid
+        && isValidString(data.authorName, 1, 100)
+        && isValidOptionalString(data, 'authorPhoto', 500)
+        && data.category in ['Automation', 'Blogging', 'AI Video', 'Monetization', 'Help']
+        && isValidString(data.title, 1, 180)
+        && isValidString(data.body, 1, 4000)
+        && data.likesCount is number && data.likesCount >= 0 && data.likesCount <= 1000000
+        && data.commentsCount is number && data.commentsCount >= 0 && data.commentsCount <= 1000000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLoungePostCounterUpdate(data) {
+      return data.keys().hasAll(['authorId', 'authorName', 'category', 'title', 'body', 'likesCount', 'commentsCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['authorId', 'authorName', 'authorPhoto', 'category', 'title', 'body', 'likesCount', 'commentsCount', 'createdAt', 'updatedAt'])
+        && isValidString(data.authorName, 1, 100)
+        && isValidOptionalString(data, 'authorPhoto', 500)
+        && data.category in ['Automation', 'Blogging', 'AI Video', 'Monetization', 'Help']
+        && isValidString(data.title, 1, 180)
+        && isValidString(data.body, 1, 4000)
+        && data.likesCount is number && data.likesCount >= 0 && data.likesCount <= 1000000
+        && data.commentsCount is number && data.commentsCount >= 0 && data.commentsCount <= 1000000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLoungeLike(data, userId) {
+      return data.keys().hasAll(['userId', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'createdAt'])
+        && data.userId == request.auth.uid
+        && userId == request.auth.uid
+        && data.createdAt is timestamp;
+    }
+
+    function isValidLoungeComment(data) {
+      return data.keys().hasAll(['authorId', 'authorName', 'body', 'createdAt'])
+        && data.keys().hasOnly(['authorId', 'authorName', 'authorPhoto', 'body', 'createdAt'])
+        && data.authorId == request.auth.uid
+        && isValidString(data.authorName, 1, 100)
+        && isValidOptionalString(data, 'authorPhoto', 500)
+        && isValidString(data.body, 1, 1500)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSupportTicket(data) {
+      return data.keys().hasAll(['ownerId', 'question', 'hasImage', 'answer', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'question', 'hasImage', 'answer', 'createdAt'])
+        && data.ownerId == request.auth.uid
+        && isValidString(data.question, 1, 2000)
+        && data.hasImage is bool
+        && isValidString(data.answer, 1, 6000)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidLearnGuide(data) {
+      return data.keys().hasAll(['title', 'url', 'topic', 'description', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['title', 'url', 'topic', 'description', 'createdBy', 'createdAt', 'updatedAt'])
+        && isValidString(data.title, 1, 180)
+        && isValidString(data.url, 8, 500)
+        && data.url.matches('^https://.*')
+        && data.topic in ['Getting Started', 'Auto Posting', 'AI Video', 'Blogging', 'YouTube Channel']
+        && isValidString(data.description, 1, 800)
+        && data.createdBy == request.auth.uid
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Trusted admin lookup documents (read-only for self/admin, writes blocked on client)
+    match /admins/{adminId} {
+      allow get: if isSignedIn() && isValidId(adminId) && (adminId == request.auth.uid || isAdmin());
+      allow list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // Private PII user profiles (strictly owner or admin)
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (userId == request.auth.uid || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerified() && isValidId(userId) && userId == request.auth.uid
+        && isValidUserProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(userId) && (userId == request.auth.uid || isAdmin())
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt']);
+      allow delete: if isAdmin();
+    }
+
+    // Split public profiles (no PII)
+    match /publicProfiles/{userId} {
+      allow get: if isValidId(userId);
+      allow list: if isSignedIn();
+      allow create: if isVerified() && isValidId(userId) && userId == request.auth.uid
+        && isValidPublicProfile(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if isVerified() && isValidId(userId) && userId == request.auth.uid
+        && isValidPublicProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'handle', 'photoURL']);
+      allow delete: if isAdmin();
+    }
+
+    // Connected social accounts & blog feeds (strictly owner or admin)
+    match /accounts/{accountId} {
+      allow get: if isSignedIn() && isValidId(accountId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(accountId)
+        && isValidAccount(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(accountId)
+        && isValidAccount(incoming())
+        && (existing().ownerId == request.auth.uid || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'handle', 'externalId', 'accountType', 'enabled',
+          'autoSync', 'feedUrl', 'studioName', 'keyHint', 'clientIdHint',
+          'hasAuthToken', 'oauthLinked', 'connected', 'isRealVerified',
+          'authMode', 'googleEmail', 'verifiedProfileUrl', 'profileBio',
+          'lastVerifiedAt', 'photoURL', 'connectionStatus', 'applicationUrl',
+          'verificationStatus', 'verificationJobId', 'updatedAt'
+        ]);
+      allow delete: if isVerified() && isValidId(accountId) && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+
+    // Cross-posted and scheduled social posts
+    match /posts/{postId} {
+      allow get: if isSignedIn() && isValidId(postId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(postId)
+        && isValidSocialPost(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(postId)
+        && isValidSocialPost(incoming())
+        && (existing().ownerId == request.auth.uid || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'content', 'mediaUrl', 'targetPlatforms', 'targetAccountIds', 'status', 'scheduledFor', 'deliveries', 'updatedAt']);
+      allow delete: if isVerified() && isValidId(postId) && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+
+    // Saved AI creations (scripts, blogs, carousels, SEO reports)
+    match /creations/{creationId} {
+      allow get: if isSignedIn() && isValidId(creationId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(creationId)
+        && isValidCreation(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(creationId)
+        && isValidCreation(incoming())
+        && (existing().ownerId == request.auth.uid || isAdmin())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'summary', 'payload', 'updatedAt']);
+      allow delete: if isVerified() && isValidId(creationId) && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+
+    // Alpha Lounge public community posts (no PII stored in this collection)
+    match /loungePosts/{loungePostId} {
+      allow get: if isValidId(loungePostId);
+      allow list: if true;
+      allow create: if isVerified() && isValidId(loungePostId)
+        && isValidLoungePost(incoming())
+        && incoming().likesCount == 0
+        && incoming().commentsCount == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(loungePostId) && (
+        (
+          isValidLoungePost(incoming())
+          && (existing().authorId == request.auth.uid || isAdmin())
+          && incoming().authorId == existing().authorId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'body', 'category', 'updatedAt'])
+        ) || (
+          isValidLoungePostCounterUpdate(incoming())
+          && incoming().authorId == existing().authorId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'updatedAt'])
+          && (incoming().likesCount == existing().likesCount + 1 || incoming().likesCount == existing().likesCount - 1)
+        ) || (
+          isValidLoungePostCounterUpdate(incoming())
+          && incoming().authorId == existing().authorId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['commentsCount', 'updatedAt'])
+          && incoming().commentsCount == existing().commentsCount + 1
+        )
+      );
+      allow delete: if isVerified() && isValidId(loungePostId) && (existing().authorId == request.auth.uid || isAdmin());
+
+      match /likes/{userId} {
+        allow get: if isValidId(loungePostId) && isValidId(userId) && isSignedIn() && (userId == request.auth.uid || isAdmin());
+        allow list: if isSignedIn() && existing().userId == request.auth.uid;
+        allow create: if isVerified() && isValidId(loungePostId) && isValidId(userId)
+          && isValidLoungeLike(incoming(), userId)
+          && incoming().createdAt == request.time
+          && existsAfter(/databases/$(database)/documents/loungePosts/$(loungePostId));
+        allow delete: if isVerified() && isValidId(loungePostId) && isValidId(userId) && userId == request.auth.uid;
+        allow update: if false;
+      }
+
+      match /comments/{commentId} {
+        allow get: if isValidId(loungePostId) && isValidId(commentId);
+        allow list: if true;
+        allow create: if isVerified() && isValidId(loungePostId) && isValidId(commentId)
+          && isValidLoungeComment(incoming())
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/loungePosts/$(loungePostId));
+        allow update: if false;
+        allow delete: if isVerified() && isValidId(loungePostId) && isValidId(commentId) && (existing().authorId == request.auth.uid || isAdmin());
+      }
+    }
+
+    // AI Support history (owner or admin only)
+    match /supportTickets/{ticketId} {
+      allow get: if isSignedIn() && isValidId(ticketId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(ticketId)
+        && isValidSupportTicket(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isVerified() && isValidId(ticketId) && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+
+    // Public Learn tutorials & YouTube links (admin-managed only)
+    match /learnGuides/{guideId} {
+      allow get: if isValidId(guideId);
+      allow list: if true;
+      allow create: if isAdmin() && isValidId(guideId)
+        && isValidLearnGuide(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(guideId)
+        && isValidLearnGuide(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'url', 'topic', 'description', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(guideId);
+    }
+
+    // Public Learn Earn featured videos & banner config (admin-managed only)
+    match /learn_earn_videos/{videoId} {
+      allow get: if isValidId(videoId);
+      allow list: if true;
+      allow create, update, delete: if isAdmin() && isValidId(videoId);
+    }
+
+    match /learn_earn_config/{docId} {
+      allow get: if isValidId(docId);
+      allow list: if true;
+      allow create, update, delete: if isAdmin() && isValidId(docId);
+    }
+  }
+}
