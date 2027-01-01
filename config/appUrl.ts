@@ -2,9 +2,10 @@
  * Canonical production URL, BACKEND_URL & CORS origin configuration for Flame Auto Post (FAP).
  * Uses backend/shared/appConstants.ts so backend/ deploys cleanly without external folder imports.
  */
-import { CANONICAL_FRONTEND_URL } from '../shared/appConstants';
+import { CANONICAL_BACKEND_URL, CANONICAL_FRONTEND_URL } from '../shared/appConstants';
 
 export const DEFAULT_FRONTEND_URL = CANONICAL_FRONTEND_URL;
+export const DEFAULT_BACKEND_URL = CANONICAL_BACKEND_URL;
 
 function normalizeBaseUrl(raw?: string, fallback = DEFAULT_FRONTEND_URL): string {
   const trimmed = String(raw || '').trim().replace(/\/+$/, '');
@@ -28,8 +29,8 @@ export const FRONTEND_URL = getFrontendUrl();
 
 export function getBackendUrl(): string {
   const raw = (process.env.BACKEND_URL || process.env.APP_URL || '').trim();
-  if (!raw) return getFrontendUrl();
-  return normalizeBaseUrl(raw, getFrontendUrl());
+  if (!raw) return DEFAULT_BACKEND_URL;
+  return normalizeBaseUrl(raw, DEFAULT_BACKEND_URL);
 }
 
 export const BACKEND_URL = getBackendUrl();
@@ -46,13 +47,13 @@ export function getBackendOrigin(): string {
   try {
     return new URL(getBackendUrl()).origin;
   } catch {
-    return getFrontendOrigin();
+    return DEFAULT_BACKEND_URL;
   }
 }
 
 export function buildOAuthCallbackUrl(platformSlug: string): string {
   const cleanSlug = encodeURIComponent(String(platformSlug || '').trim().toLowerCase());
-  return `${getFrontendOrigin()}/api/auth/${cleanSlug}/callback`;
+  return `${getBackendOrigin()}/api/auth/${cleanSlug}/callback`;
 }
 
 export function buildAccountsRedirectUrl(params: { connected?: string; error?: string }): string {
@@ -65,7 +66,12 @@ export function buildAccountsRedirectUrl(params: { connected?: string; error?: s
 export function getAllowedCorsOrigins(): Set<string> {
   const allowed = new Set<string>([
     DEFAULT_FRONTEND_URL,
+    DEFAULT_BACKEND_URL,
     getFrontendOrigin(),
+    getBackendOrigin(),
+    'http://localhost:3000',
+    'http://localhost:5173',
+    'http://localhost:4173',
   ]);
   const envUrls = [
     process.env.APP_URL,
