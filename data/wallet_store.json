@@ -1,0 +1,44 @@
+{
+  "users": {
+    "epmHDMtNCHV4M8uLYDBiONQljIf1": {
+      "uid": "epmHDMtNCHV4M8uLYDBiONQljIf1",
+      "email": "loversfreefire12244@gmail.com",
+      "displayName": "loversfreefire12244",
+      "points": 798050,
+      "isPremium": true,
+      "totalGifted": 800050,
+      "totalSpent": 2000,
+      "lastCheckInAt": "2027-01-01T02:14:57.312Z",
+      "checkInStreak": 1,
+      "referralCode": "FAP-QLJIF1",
+      "referredByUid": null,
+      "referralRewarded": false,
+      "referralCount": 0,
+      "updatedAt": "2027-01-01T02:17:55.996Z"
+    }
+  },
+  "payments": [],
+  "orders": [],
+  "transactions": [
+    {
+      "id": "tx_1798769875996_ij6fv",
+      "uid": "epmHDMtNCHV4M8uLYDBiONQljIf1",
+      "email": "loversfreefire12244@gmail.com",
+      "type": "order_spend",
+      "amount": -1000,
+      "balanceAfter": 798050,
+      "note": "TrafficGenner QA Run (YouTube Shorts · 200 slots)",
+      "createdAt": "2027-01-01T02:17:55.996Z"
+    },
+    {
+      "id": "tx_1798769799149_ybqs9",
+      "uid": "epmHDMtNCHV4M8uLYDBiONQljIf1",
+      "email": "loversfreefire12244@gmail.com",
+      "type": "order_spend",
+      "amount": -1000,
+      "balanceAfter": 799050,
+      "note": "TrafficGenner QA Run (YouTube Shorts · 1,000 slots)",
+      "createdAt": "2027-01-01T02:16:39.149Z"
+    }
+  ]
+}
