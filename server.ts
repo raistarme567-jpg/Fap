@@ -82,12 +82,27 @@ import { httpSelfHealer } from './agents/httpSelfHealer';
 import { intrusionBlocker } from './agents/intrusionBlocker';
 import { rootAuditor } from './agents/rootAuditorMailer';
 import {
+  CMS_UPLOADS_DIR,
   PUBLIC_UPLOADS_ROOT,
   externalizeDataUrlsInObject,
   readJsonSafe,
   saveDataUrlToUploads,
+  saveDataUrlToUploadsAsync,
+  writeJsonAtomic,
   writeJsonAtomicSync,
 } from './utils/safeJsonStore';
+import {
+  aiMediaQueue,
+  consumeJobTempFile,
+  getJobRecord,
+  getPublicJobSnapshot,
+  getQueueHealthStats,
+  listJobsForOwner,
+  safeUnlink,
+  startTempCleanupScheduler,
+  streamRequestBodyToFile,
+  writeBase64StreamToFile,
+} from './services/backgroundJobQueue';
 
 const serverDir = path.dirname(fileURLToPath(import.meta.url));
 // Load backend/.env strictly relative to backend/ so it works from any working directory.
@@ -102,8 +117,8 @@ const PORT = Number(process.env.PORT) || 3000;
 
 // Trust reverse proxy headers so client IP detection works reliably behind Cloud Run / Render / Nginx
 app.set('trust proxy', 1);
-app.use(express.json({ limit: '25mb' }));
-app.use(express.urlencoded({ extended: true, limit: '25mb' }));
+app.use(express.json({ limit: '12mb' }));
+app.use(express.urlencoded({ extended: true, limit: '12mb' }));
 
 // Serve uploaded Learn Earn banners & thumbnails reliably via HTTP
 const LEARN_EARN_UPLOADS_DIR = path.resolve(__dirname, 'data', 'uploads', 'learn-earn');
@@ -157,6 +172,91 @@ app.use('/api', (req, res, next) => {
     });
   });
   next();
+});
+
+// Lightweight Async Background Job Status, List & Streaming Artifact Download API
+app.get('/api/jobs', async (req, res) => {
+  try {
+    const userCheck = await verifyAnyFirebaseUser(req).catch(() => ({ ok: false, uid: undefined }));
+    const stats = getQueueHealthStats();
+    const jobs = userCheck.ok && userCheck.uid ? listJobsForOwner(userCheck.uid, 20) : [];
+    res.json({ ok: true, ...stats, jobs });
+  } catch (err) {
+    handleApiError(res, err, 'jobs-list');
+  }
+});
+
+app.get('/api/jobs/:jobId', async (req, res) => {
+  try {
+    const jobId = String(req.params.jobId || '').trim();
+    const raw = getJobRecord(jobId);
+    if (!raw) {
+      res.status(404).json({ ok: false, error: 'Background job not found or expired.' });
+      return;
+    }
+    if (raw.ownerUid) {
+      const userCheck = await verifyAnyFirebaseUser(req).catch(() => ({ ok: false, uid: undefined }));
+      if (!userCheck.ok || userCheck.uid !== raw.ownerUid) {
+        res.status(401).json({ ok: false, error: 'Unauthorized access to this job.' });
+        return;
+      }
+    }
+    const snapshot = getPublicJobSnapshot(jobId);
+    if (!snapshot) {
+      res.status(404).json({ ok: false, error: 'Background job not found.' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(snapshot);
+  } catch (err) {
+    handleApiError(res, err, 'job-status');
+  }
+});
+
+app.get('/api/jobs/:jobId/download', async (req, res) => {
+  const jobId = String(req.params.jobId || '').trim();
+  const raw = getJobRecord(jobId);
+  if (!raw || raw.status !== 'completed' || !raw.tempFilePath) {
+    res.status(404).json({ error: 'Job output file not available or already downloaded.' });
+    return;
+  }
+  if (raw.ownerUid) {
+    const userCheck = await verifyAnyFirebaseUser(req).catch(() => ({ ok: false, uid: undefined }));
+    if (!userCheck.ok || userCheck.uid !== raw.ownerUid) {
+      res.status(401).json({ error: 'Unauthorized access to this download.' });
+      return;
+    }
+  }
+  const artifact = consumeJobTempFile(jobId);
+  if (!artifact) {
+    res.status(404).json({ error: 'Job output file expired.' });
+    return;
+  }
+  try {
+    const stat = await fs.promises.stat(artifact.filePath);
+    res.setHeader('Content-Type', artifact.contentType);
+    res.setHeader('Content-Length', stat.size);
+    res.setHeader('Content-Disposition', `attachment; filename="${artifact.fileName.replace(/[^a-zA-Z0-9._-]/g, '_')}"`);
+    const stream = fs.createReadStream(artifact.filePath);
+    const cleanup = () => {
+      void safeUnlink(artifact.filePath);
+    };
+    stream.once('error', (err) => {
+      console.error('[JobDownloadStream]', err.message);
+      cleanup();
+      if (!res.headersSent) res.status(500).json({ error: 'Failed streaming output file.' });
+      else res.destroy(err);
+    });
+    res.once('finish', cleanup);
+    res.once('close', () => {
+      if (!stream.destroyed) stream.destroy();
+      cleanup();
+    });
+    stream.pipe(res);
+  } catch {
+    await safeUnlink(artifact.filePath);
+    if (!res.headersSent) res.status(404).json({ error: 'Job output file missing on disk.' });
+  }
 });
 
 // Backend-only autonomous observers & security shield (no frontend control endpoints)
@@ -3420,13 +3520,9 @@ function loadAutoPostJobs(): AutoPostJob[] {
 }
 const autoPostJobs: AutoPostJob[] = loadAutoPostJobs();
 function persistAutoPostJobs() {
-  try {
-    const dir = path.dirname(AUTOPOST_JOBS_PATH);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(AUTOPOST_JOBS_PATH, JSON.stringify(autoPostJobs.slice(0, 120), null, 2), 'utf8');
-  } catch {
-    // ignore read-only fs
-  }
+  void writeJsonAtomic(AUTOPOST_JOBS_PATH, autoPostJobs.slice(0, 120)).catch((err) => {
+    console.warn('[AutoPostJobs] Async persist warning:', err instanceof Error ? err.message : err);
+  });
 }
 const MAX_STORED_JOBS = 120;
 
@@ -5249,6 +5345,41 @@ registerOAuthRoutes(app, {
   },
 });
 
+// Admin-only one-click download for frontend/.env and backend/.env (no runtime host secrets injected)
+app.get('/api/admin/env-file/:target', async (req, res) => {
+  const admin = await isAuthorizedAdmin(req);
+  if (!admin.ok) {
+    res.status(401).json({ error: 'Admin authentication required.' });
+    return;
+  }
+  const target = String(req.params.target || '').trim().toLowerCase();
+  let filePath = '';
+  if (target === 'frontend') {
+    filePath = path.resolve(__dirname, '..', 'frontend', '.env');
+  } else if (target === 'backend') {
+    filePath = path.resolve(__dirname, '.env');
+  } else {
+    res.status(400).json({ error: 'Invalid env file target.' });
+    return;
+  }
+  try {
+    await fs.promises.access(filePath, fs.constants.R_OK);
+  } catch {
+    res.status(404).json({ error: `${target}/.env file not found.` });
+    return;
+  }
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename=".env"');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'no-store');
+  const stream = fs.createReadStream(filePath, 'utf8');
+  stream.on('error', () => {
+    if (!res.headersSent) res.status(500).json({ error: 'Could not read env file.' });
+    else res.destroy();
+  });
+  stream.pipe(res);
+});
+
 // Admin-only owner platform OAuth App credentials (DB overrides backend/.env seamlessly)
 app.get('/api/admin/oauth-apps', async (req, res) => {
   const check = await verifyAdminFirebaseRequest(req);
@@ -6174,18 +6305,59 @@ app.post('/api/admin/learn-earn/upload-image', async (req, res) => {
     res.status(401).json({ error: 'Admin authorization required.' });
     return;
   }
+  const contentType = String(req.headers['content-type'] || '').toLowerCase();
+  const headerKind = String(req.headers['x-upload-kind'] || '').toLowerCase();
+  const maxBytes = 10 * 1024 * 1024;
+
+  // Preferred path: raw binary image stream directly to disk (zero Base64 RAM spike)
+  if (contentType.startsWith('image/')) {
+    const ext = contentType.includes('jpeg') || contentType.includes('jpg')
+      ? 'jpg'
+      : contentType.includes('webp')
+        ? 'webp'
+        : contentType.includes('gif')
+          ? 'gif'
+          : 'png';
+    const kind = headerKind === 'thumb' ? 'thumb' : 'banner';
+    const fileName = `${kind}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}.${ext}`;
+    const destPath = path.resolve(CMS_UPLOADS_DIR, fileName);
+    if (!destPath.startsWith(CMS_UPLOADS_DIR + path.sep)) {
+      res.status(400).json({ error: 'Invalid upload destination.' });
+      return;
+    }
+    try {
+      const { bytesWritten } = await streamRequestBodyToFile(req, destPath, maxBytes);
+      if (!bytesWritten) {
+        await safeUnlink(destPath);
+        res.status(400).json({ error: 'Empty image upload stream.' });
+        return;
+      }
+      res.json({ success: true, url: `/uploads/cms/${fileName}` });
+    } catch (err) {
+      await safeUnlink(destPath);
+      const status = (err as { statusCode?: number })?.statusCode || 500;
+      res.status(status).json({ error: err instanceof Error ? err.message : 'Image stream upload failed.' });
+    }
+    return;
+  }
+
+  // Backward-compatible path: chunked non-blocking Base64 data URL save
   const dataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl : '';
   const kind = req.body?.kind === 'thumb' ? 'thumb' : 'banner';
   if (!dataUrl || !dataUrl.startsWith('data:image/')) {
     res.status(400).json({ error: 'Valid image file data is required.' });
     return;
   }
-  const savedUrl = saveLearnEarnDataUrlToFile(dataUrl, kind);
-  if (!savedUrl) {
-    res.status(400).json({ error: 'Image could not be saved (max 8MB PNG/JPG/WebP/GIF).' });
-    return;
+  try {
+    const savedUrl = await saveDataUrlToUploadsAsync(dataUrl, 'cms', kind);
+    if (!savedUrl) {
+      res.status(400).json({ error: 'Image could not be saved (max 10MB PNG/JPG/WebP/GIF).' });
+      return;
+    }
+    res.json({ success: true, url: savedUrl });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Image upload failed.' });
   }
-  res.json({ success: true, url: savedUrl });
 });
 
 app.post('/api/admin/learn-earn/config', async (req, res) => {
@@ -7141,12 +7313,15 @@ app.post('/api/ai/shorts-batch', async (req, res) => {
       return;
     }
 
-    const interaction = await createResilientInteraction(ai, {
-      model: MODEL_ID,
-      store: false,
-      system_instruction:
-        'You are a safe, policy-compliant viral short-form video creator. Never produce harmful, hateful, or spam content.',
-      input: `Generate exactly ${safeCount} distinct viral vertical short video scripts in ${language}.
+    const wantAsync = req.query.async === '1' || req.body?.async === true;
+    const executeBatch = async (onProgress?: (pct: number, stage: string) => void) => {
+      onProgress?.(18, `Generating ${safeCount} short scripts via Gemini...`);
+      const interaction = await createResilientInteraction(ai, {
+        model: MODEL_ID,
+        store: false,
+        system_instruction:
+          'You are a safe, policy-compliant viral short-form video creator. Never produce harmful, hateful, or spam content.',
+        input: `Generate exactly ${safeCount} distinct viral vertical short video scripts in ${language}.
 Category/Niche: ${String(category).slice(0, 100)}
 Voice: ${voiceGender} — ${voicePersona}
 Subtitles Enabled: ${subtitlesOn ? 'yes' : 'no'}
@@ -7157,34 +7332,59 @@ Return strict JSON with key "shorts": an array of ${safeCount} objects with:
 - script (string: crisp 25-second spoken narration)
 - captions (array of 4 short caption lines)
 - hashtags (array of 4 hashtags)`,
-      response_format: {
-        type: 'object',
-        properties: {
-          shorts: {
-            type: 'array',
-            items: {
-              type: 'object',
-              properties: {
-                title: { type: 'string' },
-                hook: { type: 'string' },
-                script: { type: 'string' },
-                captions: { type: 'array', items: { type: 'string' } },
-                hashtags: { type: 'array', items: { type: 'string' } },
+        response_format: {
+          type: 'object',
+          properties: {
+            shorts: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  title: { type: 'string' },
+                  hook: { type: 'string' },
+                  script: { type: 'string' },
+                  captions: { type: 'array', items: { type: 'string' } },
+                  hashtags: { type: 'array', items: { type: 'string' } },
+                },
+                required: ['title', 'hook', 'script', 'captions'],
               },
-              required: ['title', 'hook', 'script', 'captions'],
             },
           },
+          required: ['shorts'],
         },
-        required: ['shorts'],
-      },
-    });
+      });
+      onProgress?.(90, 'Parsing batch script output...');
+      const parsed = JSON.parse(interaction.output_text?.trim() || '{"shorts":[]}');
+      return {
+        shorts: Array.isArray(parsed.shorts) ? parsed.shorts.slice(0, safeCount) : [],
+        usedUserKey,
+        usedKeyHint: maskedHint || 'Gemini Key',
+      };
+    };
 
-    const parsed = JSON.parse(interaction.output_text?.trim() || '{"shorts":[]}');
-    res.json({
-      shorts: Array.isArray(parsed.shorts) ? parsed.shorts.slice(0, safeCount) : [],
-      usedUserKey,
-      usedKeyHint: maskedHint || 'Gemini Key',
-    });
+    if (wantAsync) {
+      const job = aiMediaQueue.enqueue({
+        type: 'shorts-batch',
+        ownerUid: uid,
+        initialStage: `Queued batch generation for ${safeCount} shorts...`,
+        timeoutMs: 120_000,
+        task: ({ updateProgress }) => executeBatch(updateProgress),
+      });
+      const queuePosition = aiMediaQueue.getQueuePosition(job.id);
+      res.status(202).json({
+        ok: true,
+        jobId: job.id,
+        status: job.status,
+        progress: job.progress,
+        stage: job.stage,
+        queuePosition,
+        pollUrl: `/api/jobs/${encodeURIComponent(job.id)}`,
+      });
+      return;
+    }
+
+    const result = await executeBatch();
+    res.json(result);
   } catch (error) {
     handleApiError(res, error, 'shorts-batch');
   }
@@ -8130,21 +8330,35 @@ try {
   // ignore
 }
 
-app.get('/api/thumbnails/:fileId', (req, res) => {
+app.get('/api/thumbnails/:fileId', async (req, res) => {
   const cleanId = String(req.params.fileId || '').replace(/[^a-zA-Z0-9._-]/g, '');
   if (!cleanId || cleanId.includes('..')) {
     res.status(400).json({ error: 'Invalid thumbnail ID.' });
     return;
   }
   const fullPath = path.resolve(GENERATED_THUMBS_DIR, cleanId);
-  if (!fullPath.startsWith(GENERATED_THUMBS_DIR + path.sep) || !fs.existsSync(fullPath)) {
+  if (!fullPath.startsWith(GENERATED_THUMBS_DIR + path.sep)) {
+    res.status(404).json({ error: 'Thumbnail artwork not found.' });
+    return;
+  }
+  try {
+    await fs.promises.access(fullPath, fs.constants.R_OK);
+  } catch {
     res.status(404).json({ error: 'Thumbnail artwork not found.' });
     return;
   }
   const ext = path.extname(cleanId).toLowerCase();
   res.setHeader('Content-Type', ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : ext === '.webp' ? 'image/webp' : 'image/png');
   res.setHeader('Cache-Control', 'public, max-age=86400');
-  fs.createReadStream(fullPath).pipe(res);
+  const stream = fs.createReadStream(fullPath);
+  stream.on('error', () => {
+    if (!res.headersSent) res.status(404).end();
+    else res.destroy();
+  });
+  res.on('close', () => {
+    if (!stream.destroyed) stream.destroy();
+  });
+  stream.pipe(res);
 });
 
 app.post('/api/ai/generate-thumbnail', async (req, res) => {
@@ -8219,61 +8433,94 @@ app.post('/api/ai/generate-thumbnail', async (req, res) => {
       return;
     }
 
-    let lastErr: unknown = null;
-    for (const cand of rawKeys) {
-      try {
-        const client = new GoogleGenAI({
-          apiKey: cand.key,
-          httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-        });
-        const interaction = await client.interactions.create({
-          model: 'gemini-3.1-flash-lite-image',
-          input: prompt,
-          response_format: {
-            type: 'image',
-            aspect_ratio: aspectRatio,
-          },
-          store: false,
-        } as Parameters<GoogleGenAI['interactions']['create']>[0]);
+    const wantAsync = req.query.async === '1' || req.body?.async === true;
+    const generateThumbnailTask = async (onProgress?: (pct: number, stage: string) => void) => {
+      let lastErr: unknown = null;
+      for (let idx = 0; idx < rawKeys.length; idx += 1) {
+        const cand = rawKeys[idx];
+        onProgress?.(Math.min(72, 18 + idx * 14), 'Generating AI thumbnail artwork...');
+        try {
+          const client = new GoogleGenAI({
+            apiKey: cand.key,
+            httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+          });
+          const interaction = await client.interactions.create({
+            model: 'gemini-3.1-flash-lite-image',
+            input: prompt,
+            response_format: {
+              type: 'image',
+              aspect_ratio: aspectRatio,
+            },
+            store: false,
+          } as Parameters<GoogleGenAI['interactions']['create']>[0]);
 
-        const img = (interaction as { output_image?: { data?: string; mime_type?: string } }).output_image;
-        if (!img?.data) {
-          throw new Error('Model did not return image artwork for this prompt.');
-        }
-        const mime = img.mime_type || 'image/png';
-        const ext = mime.includes('jpeg') || mime.includes('jpg') ? '.jpg' : mime.includes('webp') ? '.webp' : '.png';
-        const fileId = `thumb_${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`;
-        const outPath = path.resolve(GENERATED_THUMBS_DIR, fileId);
-        fs.writeFileSync(outPath, Buffer.from(img.data, 'base64'));
+          const img = (interaction as { output_image?: { data?: string; mime_type?: string } }).output_image;
+          if (!img?.data) {
+            throw new Error('Model did not return image artwork for this prompt.');
+          }
+          onProgress?.(85, 'Streaming thumbnail artwork to disk...');
+          const mime = img.mime_type || 'image/png';
+          const ext = mime.includes('jpeg') || mime.includes('jpg') ? '.jpg' : mime.includes('webp') ? '.webp' : '.png';
+          const fileId = `thumb_${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`;
+          const outPath = path.resolve(GENERATED_THUMBS_DIR, fileId);
+          await writeBase64StreamToFile(img.data, outPath, 15 * 1024 * 1024);
 
-        res.json({
-          ok: true,
-          imageUrl: `/api/thumbnails/${fileId}`,
-          mimeType: mime,
-          style,
-          aspectRatio,
-          usedUserKey: cand.usedUserKey,
-          usedKeyHint: cand.hint,
-        });
-        return;
-      } catch (err) {
-        lastErr = err;
-        const msg = err instanceof Error ? err.message : String(err);
-        if (/403|PERMISSION_DENIED|billing|RESOURCE_EXHAUSTED|429/i.test(msg)) {
-          continue;
+          return {
+            ok: true,
+            imageUrl: `/api/thumbnails/${fileId}`,
+            mimeType: mime,
+            style,
+            aspectRatio,
+            usedUserKey: cand.usedUserKey,
+            usedKeyHint: cand.hint,
+          };
+        } catch (err) {
+          lastErr = err;
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/403|PERMISSION_DENIED|billing|RESOURCE_EXHAUSTED|429/i.test(msg)) {
+            continue;
+          }
         }
       }
-    }
 
-    const detail = lastErr instanceof Error ? lastErr.message : 'AI image generation failed.';
-    res.status(502).json({
-      error: /403|billing|PERMISSION_DENIED/i.test(detail)
+      const detail = lastErr instanceof Error ? lastErr.message : 'AI image generation failed.';
+      const friendly = /403|billing|PERMISSION_DENIED/i.test(detail)
         ? 'AI image generation requires a billing-enabled Gemini API key. Check your key in Settings > Secrets or the Gemini tab.'
         : /429|RESOURCE_EXHAUSTED/i.test(detail)
           ? 'All configured Gemini keys are temporarily rate-limited. Wait a moment or add another key in the Gemini tab.'
-          : detail,
-    });
+          : detail;
+      throw Object.assign(new Error(friendly), { statusCode: 502 });
+    };
+
+    if (wantAsync) {
+      const job = aiMediaQueue.enqueue({
+        type: 'generate-thumbnail',
+        ownerUid: uid,
+        initialStage: 'Queued for AI thumbnail artwork generation...',
+        timeoutMs: 120_000,
+        task: ({ updateProgress }) => generateThumbnailTask(updateProgress),
+      });
+      const queuePosition = aiMediaQueue.getQueuePosition(job.id);
+      res.status(202).json({
+        ok: true,
+        jobId: job.id,
+        status: job.status,
+        progress: job.progress,
+        stage: queuePosition > 0 ? `Queued (#${queuePosition} in line) for thumbnail generation...` : job.stage,
+        queuePosition,
+        pollUrl: `/api/jobs/${encodeURIComponent(job.id)}`,
+      });
+      return;
+    }
+
+    const result = await generateThumbnailTask();
+    res.json(result);
   } catch (err) {
+    const status = (err as { statusCode?: number })?.statusCode;
+    if (status === 502) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'AI image generation failed.' });
+      return;
+    }
     handleApiError(res, err, 'generate-thumbnail');
   }
 });
@@ -9365,7 +9612,7 @@ async function startServer() {
       if (req.originalUrl.startsWith('/api/')) return next();
       try {
         const indexPath = path.resolve(frontendRoot, 'index.html');
-        let html = fs.readFileSync(indexPath, 'utf-8');
+        let html = await fs.promises.readFile(indexPath, 'utf-8');
         html = await vite.transformIndexHtml(req.originalUrl, html);
         res.status(200).set({ 'Content-Type': 'text/html' }).end(html);
       } catch (err) {
@@ -9391,6 +9638,7 @@ async function startServer() {
     });
   }
 
+  startTempCleanupScheduler();
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Flame Auto Post server listening on port ${PORT} (FRONTEND_URL=${FRONTEND_URL}, BACKEND_URL=${BACKEND_URL})`);
   });
