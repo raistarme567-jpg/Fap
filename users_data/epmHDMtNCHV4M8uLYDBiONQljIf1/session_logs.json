@@ -1,9 +1,29 @@
 {
   "userId": "epmHDMtNCHV4M8uLYDBiONQljIf1",
   "firstSeenAt": "2026-12-31T22:54:27.184Z",
-  "lastSeenAt": "2027-01-01T03:04:18.386Z",
-  "totalDurationMinutes": 212,
+  "lastSeenAt": "2027-01-01T03:17:18.649Z",
+  "totalDurationMinutes": 215,
   "sessions": [
+    {
+      "sessionId": "sess_1798773433768_rnmhg",
+      "startedAt": "2027-01-01T03:17:18.649Z",
+      "lastSeenAt": "2027-01-01T03:17:18.649Z",
+      "durationMinutes": 1,
+      "email": "loversfreefire12244@gmail.com",
+      "displayName": "Free fire Lovers",
+      "photoURL": "https://lh3.googleusercontent.com/a/ACg8ocJ3iD1uA5HnizZ-qP3E7nfScjn7uxJ4f89LP-ITxSWSBTaUPE4=s96-c",
+      "userAgent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36"
+    },
+    {
+      "sessionId": "sess_1798772954666_ieudp",
+      "startedAt": "2027-01-01T03:14:24.810Z",
+      "lastSeenAt": "2027-01-01T03:16:23.380Z",
+      "durationMinutes": 2,
+      "email": "loversfreefire12244@gmail.com",
+      "displayName": "Free fire Lovers",
+      "photoURL": "https://lh3.googleusercontent.com/a/ACg8ocJ3iD1uA5HnizZ-qP3E7nfScjn7uxJ4f89LP-ITxSWSBTaUPE4=s96-c",
+      "userAgent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36"
+    },
     {
       "sessionId": "sess_1798772203582_roqda",
       "startedAt": "2027-01-01T02:56:45.808Z",
