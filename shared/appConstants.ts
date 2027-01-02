@@ -4,6 +4,7 @@
  */
 
 export const CANONICAL_FRONTEND_URL = 'https://flameautopost.netlify.app';
+export const CANONICAL_BACKEND_URL = 'https://fap-w286.onrender.com';
 
 export const OAUTH_PLATFORM_SLUGS = [
   'facebook',
