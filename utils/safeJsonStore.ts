@@ -182,6 +182,78 @@ export function saveDataUrlToUploads(
 }
 
 /**
+ * Non-blocking chunked-stream variant of saveDataUrlToUploads so large image/audio/video
+ * data URLs are decoded incrementally to disk without duplicating giant Buffers in RAM.
+ */
+export async function saveDataUrlToUploadsAsync(
+  rawDataUrl: string,
+  category: 'cms' | 'media',
+  prefix: string,
+): Promise<string | null> {
+  const trimmed = String(rawDataUrl || '').trim();
+  const match = trimmed.match(/^data:([a-zA-Z0-9.+/-]+);base64,([A-Za-z0-9+/=\s]+)$/);
+  if (!match) return null;
+  const mime = match[1].toLowerCase();
+  const ext = MIME_TO_EXT[mime];
+  if (!ext) return null;
+
+  const cleaned = match[2].replace(/\s+/g, '');
+  const maxBytes = mime.startsWith('video/') ? 25 * 1024 * 1024 : 10 * 1024 * 1024;
+  const estBytes = Math.floor((cleaned.length * 3) / 4);
+  if (!estBytes || estBytes > maxBytes) return null;
+
+  const targetDir = category === 'cms' ? CMS_UPLOADS_DIR : MEDIA_UPLOADS_DIR;
+  await fs.promises.mkdir(targetDir, { recursive: true });
+  const fileName = `${sanitizePrefix(prefix)}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}.${ext}`;
+  const fullPath = path.resolve(targetDir, fileName);
+  if (!fullPath.startsWith(targetDir + path.sep)) return null;
+
+  const CHUNK_CHARS = 65_536;
+  await new Promise<void>((resolve, reject) => {
+    const ws = fs.createWriteStream(fullPath, { flags: 'w' });
+    let offset = 0;
+    let total = 0;
+    let done = false;
+    const fail = (err: Error) => {
+      if (done) return;
+      done = true;
+      ws.destroy();
+      void fs.promises.unlink(fullPath).catch(() => undefined).finally(() => reject(err));
+    };
+    ws.once('error', fail);
+    ws.once('finish', () => {
+      if (done) return;
+      done = true;
+      resolve();
+    });
+    const pump = () => {
+      try {
+        while (offset < cleaned.length && !done) {
+          const slice = cleaned.slice(offset, offset + CHUNK_CHARS);
+          offset += slice.length;
+          const chunk = Buffer.from(slice, 'base64');
+          total += chunk.length;
+          if (total > maxBytes) {
+            fail(new Error('Payload exceeds max upload size.'));
+            return;
+          }
+          if (!ws.write(chunk)) {
+            ws.once('drain', pump);
+            return;
+          }
+        }
+        if (!done) ws.end();
+      } catch (err) {
+        fail(err instanceof Error ? err : new Error('Decode failed'));
+      }
+    };
+    pump();
+  });
+
+  return `/uploads/${category}/${fileName}`;
+}
+
+/**
  * Saves a raw Base64 audio payload (WAV/MP3/OGG) without a `data:` prefix
  * into `backend/public/uploads/media/` and returns `/uploads/media/<filename>`.
  */
