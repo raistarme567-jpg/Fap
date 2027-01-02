@@ -3,6 +3,7 @@ import type express from 'express';
 import {
   buildAccountsRedirectUrl,
   buildOAuthCallbackUrl,
+  getBackendUrl,
   getFrontendOrigin,
   getFrontendUrl,
 } from '../config/appUrl';
@@ -630,6 +631,7 @@ export function registerOAuthRoutes(
     res.json({
       ok: true,
       frontendUrl: getFrontendUrl(),
+      backendUrl: getBackendUrl(),
       origin,
       count: platforms.length,
       platforms,

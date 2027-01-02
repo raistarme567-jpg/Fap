@@ -2,12 +2,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import express from 'express';
 import type { GoogleGenAI } from '@google/genai';
-import { getFrontendUrl } from '../config/appUrl';
+import { getBackendUrl } from '../config/appUrl';
 import {
   ALLOWED_TTS_VOICES,
   createSignedMediaToken,
   deleteUserSlot,
-  deleteUserVideo,
+  deleteUserVideoAsync,
   extractJsonFromText,
   getUserVideoAssetPath,
   getUserVideoRecord,
@@ -23,7 +23,7 @@ import {
   sanitizeMood,
   saveUserSlot,
   synthesizeTtsWav,
-  transcodeToMp4AndSave,
+  transcodeFileToMp4AndSave,
   verifySignedMediaToken,
   type CharacterDuoSlot,
   type CharacterEnvironment,
@@ -34,6 +34,12 @@ import {
   type ShortScriptBundle,
   type TtsVoiceName,
 } from './shorts3dEngine';
+import {
+  createTempMediaPath,
+  mediaRenderQueue,
+  safeUnlink,
+  streamRequestBodyToFile,
+} from './backgroundJobQueue';
 import { publishLiveToPlatform } from './platformVerifier';
 
 interface Shorts3dDeps {
@@ -930,61 +936,100 @@ export function registerShorts3dRoutes(app: express.Express, deps: Shorts3dDeps)
     }
   });
 
-  // --- 9. Real ffmpeg MP4 Encoder & Gallery Saver ---
-  app.post(
-    '/api/3d-shorts/encode-mp4',
-    express.raw({ type: ['video/webm', 'video/mp4', 'application/octet-stream'], limit: '85mb' }),
-    async (req, res) => {
-      const auth = await requireAuth(req, res);
-      if (!auth) return;
+  // --- 9. Streaming Disk Upload + Async Queued FFmpeg MP4 Encoder (HTTP 202) ---
+  app.post('/api/3d-shorts/encode-mp4', async (req, res) => {
+    const auth = await requireAuth(req, res);
+    if (!auth) return;
+
+    const ct = String(req.headers['content-type'] || '').toLowerCase();
+    const inputExt: 'webm' | 'mp4' = ct.includes('mp4') ? 'mp4' : 'webm';
+    const maxBytes = 90 * 1024 * 1024;
+    let inputPath = '';
+
+    try {
+      const metaHeader = String(req.headers['x-short-meta'] || '{}');
+      let meta: Record<string, unknown> = {};
       try {
-        const rawBuffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
-        if (rawBuffer.length < 1024) {
-          res.status(400).json({ error: 'Recorded video stream is empty or too short.' });
-          return;
-        }
-        const metaHeader = String(req.headers['x-short-meta'] || '{}');
-        let meta: Record<string, unknown> = {};
-        try {
-          meta = JSON.parse(decodeURIComponent(metaHeader)) as Record<string, unknown>;
-        } catch {
-          meta = {};
-        }
-
-        const ct = String(req.headers['content-type'] || '').toLowerCase();
-        const inputExt: 'webm' | 'mp4' = ct.includes('mp4') ? 'mp4' : 'webm';
-        const saveToGallery = meta.saveToGallery !== false;
-
-        const out = await transcodeToMp4AndSave({
-          uid: auth.uid,
-          rawVideoBuffer: rawBuffer,
-          inputExt,
-          title: String(meta.title || '3D Short Video'),
-          socialTitle: String(meta.socialTitle || meta.title || '3D Short Video'),
-          socialCaption: String(meta.socialCaption || ''),
-          hashtags: Array.isArray(meta.hashtags) ? meta.hashtags.map(String) : [],
-          durationSec: Number(meta.durationSec) || 30,
-          language: String(meta.language || 'English'),
-          duoName: String(meta.duoName || '3D Duo'),
-          thumbBase64: typeof meta.thumbBase64 === 'string' ? meta.thumbBase64 : undefined,
-          saveToGallery,
-        });
-
-        if (out.record) {
-          res.json({ ok: true, video: attachSignedUrls(auth.uid, out.record) });
-        } else {
-          res.setHeader('Content-Type', 'video/mp4');
-          res.setHeader('Content-Disposition', `attachment; filename="${out.fileName}"`);
-          res.send(out.mp4Buffer);
-          try {
-            if (fs.existsSync(out.mp4Path)) fs.unlinkSync(out.mp4Path);
-          } catch { /* ignore */ }
-        }
-      } catch (err) {
-        res.status(500).json({ error: err instanceof Error ? err.message : 'MP4 encoding failed on server.' });
+        meta = JSON.parse(decodeURIComponent(metaHeader)) as Record<string, unknown>;
+      } catch {
+        meta = {};
       }
-    },
-  );
+
+      inputPath = await createTempMediaPath('upload_3d', inputExt);
+      const { bytesWritten } = await streamRequestBodyToFile(req, inputPath, maxBytes);
+      if (bytesWritten < 1024) {
+        await safeUnlink(inputPath);
+        res.status(400).json({ error: 'Recorded video stream is empty or too short.' });
+        return;
+      }
+
+      const saveToGallery = meta.saveToGallery !== false;
+      const job = mediaRenderQueue.enqueue<{
+        ok: true;
+        video?: ReturnType<typeof attachSignedUrls>;
+        fileName?: string;
+        sizeBytes?: number;
+      }>({
+        type: '3d-short-encode-mp4',
+        ownerUid: auth.uid,
+        initialStage: 'Queued for H.264/AAC MP4 encoding...',
+        timeoutMs: 180_000,
+        cleanup: () => safeUnlink(inputPath),
+        task: async ({ updateProgress, signal }) => {
+          const out = await transcodeFileToMp4AndSave({
+            uid: auth.uid,
+            inputPath,
+            title: String(meta.title || '3D Short Video'),
+            socialTitle: String(meta.socialTitle || meta.title || '3D Short Video'),
+            socialCaption: String(meta.socialCaption || ''),
+            hashtags: Array.isArray(meta.hashtags) ? meta.hashtags.map(String) : [],
+            durationSec: Number(meta.durationSec) || 30,
+            language: String(meta.language || 'English'),
+            duoName: String(meta.duoName || '3D Duo'),
+            thumbBase64: typeof meta.thumbBase64 === 'string' ? meta.thumbBase64 : undefined,
+            saveToGallery,
+            signal,
+            onProgress: (pct, stage) => updateProgress(pct, stage),
+          });
+
+          if (out.record) {
+            return {
+              result: {
+                ok: true,
+                video: attachSignedUrls(auth.uid, out.record),
+              },
+            };
+          }
+
+          return {
+            result: {
+              ok: true,
+              fileName: out.fileName,
+              sizeBytes: out.sizeBytes,
+            },
+            tempFilePath: out.mp4Path,
+            downloadFileName: out.fileName,
+            downloadContentType: 'video/mp4',
+          };
+        },
+      });
+
+      const queuePosition = mediaRenderQueue.getQueuePosition(job.id);
+      res.status(202).json({
+        ok: true,
+        jobId: job.id,
+        status: job.status,
+        progress: job.progress,
+        stage: queuePosition > 0 ? `Queued (#${queuePosition} in line) for MP4 encoding...` : job.stage,
+        queuePosition,
+        pollUrl: `/api/jobs/${encodeURIComponent(job.id)}`,
+      });
+    } catch (err) {
+      if (inputPath) await safeUnlink(inputPath);
+      const status = (err as { statusCode?: number })?.statusCode || 500;
+      res.status(status).json({ error: err instanceof Error ? err.message : 'MP4 encoding upload failed.' });
+    }
+  });
 
   // --- 10. My 3D Shorts Gallery ---
   app.get('/api/3d-shorts/videos', async (req, res) => {
@@ -1021,22 +1066,43 @@ export function registerShorts3dRoutes(app: express.Express, deps: Shorts3dDeps)
       return;
     }
     const filePath = getUserVideoAssetPath(uid, rec.fileName);
-    if (!fs.existsSync(filePath)) {
+    let stat: fs.Stats;
+    try {
+      stat = await fs.promises.stat(filePath);
+    } catch {
       res.status(404).json({ error: 'Rendered MP4 file missing.' });
       return;
     }
 
-    const stat = fs.statSync(filePath);
     if (req.query.download === '1') {
       const safeDownloadName = rec.title.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 50) || videoId;
       res.setHeader('Content-Disposition', `attachment; filename="${safeDownloadName}.mp4"`);
     }
 
+    const streamAndGuard = (stream: fs.ReadStream) => {
+      stream.on('error', (streamErr) => {
+        console.error('[VideoStream]', streamErr.message);
+        if (!res.headersSent) {
+          res.status(500).json({ error: 'Failed reading video stream.' });
+        } else {
+          res.destroy(streamErr);
+        }
+      });
+      res.on('close', () => {
+        if (!stream.destroyed) stream.destroy();
+      });
+      stream.pipe(res);
+    };
+
     const range = req.headers.range;
     if (range) {
       const parts = range.replace(/bytes=/, '').split('-');
-      const start = parseInt(parts[0], 10);
-      const end = parts[1] ? parseInt(parts[1], 10) : stat.size - 1;
+      const start = Math.max(0, parseInt(parts[0], 10) || 0);
+      const end = parts[1] ? Math.min(stat.size - 1, parseInt(parts[1], 10) || stat.size - 1) : stat.size - 1;
+      if (start >= stat.size || start > end) {
+        res.status(416).setHeader('Content-Range', `bytes */${stat.size}`).end();
+        return;
+      }
       const chunkSize = end - start + 1;
       res.writeHead(206, {
         'Content-Range': `bytes ${start}-${end}/${stat.size}`,
@@ -1044,14 +1110,14 @@ export function registerShorts3dRoutes(app: express.Express, deps: Shorts3dDeps)
         'Content-Length': chunkSize,
         'Content-Type': 'video/mp4',
       });
-      fs.createReadStream(filePath, { start, end }).pipe(res);
+      streamAndGuard(fs.createReadStream(filePath, { start, end }));
     } else {
       res.writeHead(200, {
         'Content-Length': stat.size,
         'Content-Type': 'video/mp4',
         'Accept-Ranges': 'bytes',
       });
-      fs.createReadStream(filePath).pipe(res);
+      streamAndGuard(fs.createReadStream(filePath));
     }
   });
 
@@ -1078,23 +1144,37 @@ export function registerShorts3dRoutes(app: express.Express, deps: Shorts3dDeps)
       return;
     }
     const thumbPath = getUserVideoAssetPath(uid, rec.thumbFileName);
-    if (!fs.existsSync(thumbPath)) {
+    try {
+      await fs.promises.access(thumbPath, fs.constants.R_OK);
+    } catch {
       res.status(404).end();
       return;
     }
     res.setHeader('Content-Type', 'image/jpeg');
-    fs.createReadStream(thumbPath).pipe(res);
+    const stream = fs.createReadStream(thumbPath);
+    stream.on('error', () => {
+      if (!res.headersSent) res.status(404).end();
+      else res.destroy();
+    });
+    res.on('close', () => {
+      if (!stream.destroyed) stream.destroy();
+    });
+    stream.pipe(res);
   });
 
   app.delete('/api/3d-shorts/videos/:videoId', async (req, res) => {
     const auth = await requireAuth(req, res);
     if (!auth) return;
-    const ok = deleteUserVideo(auth.uid, String(req.params.videoId || ''));
-    if (!ok) {
-      res.status(404).json({ error: 'Video not found.' });
-      return;
+    try {
+      const ok = await deleteUserVideoAsync(auth.uid, String(req.params.videoId || ''));
+      if (!ok) {
+        res.status(404).json({ error: 'Video not found.' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed deleting video.' });
     }
-    res.json({ ok: true });
   });
 
   // --- 11. Real Auto-Post Saved 3D Short to Connected Verified Channel ---
@@ -1120,10 +1200,11 @@ export function registerShorts3dRoutes(app: express.Express, deps: Shorts3dDeps)
     const forwardedHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
     const rawHost = forwardedHost || String(req.get('host') || '').trim();
     const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
-    const appOrigin =
+    const appOrigin = (
       rawHost && !/^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(rawHost)
         ? `${proto}://${rawHost}`
-        : getFrontendUrl();
+        : getBackendUrl()
+    ).replace(/\/+$/, '');
     const fileToken = createSignedMediaToken(auth.uid, rec.id, 'file');
     const signedVideoUrl = `${appOrigin}/api/3d-shorts/videos/${encodeURIComponent(rec.id)}/file?uid=${encodeURIComponent(auth.uid)}&t=${encodeURIComponent(fileToken)}`;
     const caption = [rec.socialTitle, rec.socialCaption, rec.hashtags.join(' ')].filter(Boolean).join('\n\n');

@@ -2,16 +2,19 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { spawn } from 'node:child_process';
 import type { GoogleGenAI } from '@google/genai';
 import {
   readJsonSafe,
   saveRawAudioBase64ToUploads,
+  writeJsonAtomic,
   writeJsonAtomicSync,
 } from '../utils/safeJsonStore';
-
-const execFileAsync = promisify(execFile);
+import {
+  createTempMediaPath,
+  safeUnlink,
+  writeBase64StreamToFile,
+} from './backgroundJobQueue';
 
 const USERS_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'users_data');
 const MEDIA_SIGN_SECRET =
@@ -380,15 +383,28 @@ export function deleteUserVideo(uid: string, videoId: string): boolean {
   const dir = safeUidDir(uid);
   try {
     const mp4 = safeFilePath(dir, target.fileName);
-    if (fs.existsSync(mp4)) fs.unlinkSync(mp4);
+    void safeUnlink(mp4);
   } catch { /* ignore */ }
   if (target.thumbFileName) {
     try {
       const th = safeFilePath(dir, target.thumbFileName);
-      if (fs.existsSync(th)) fs.unlinkSync(th);
+      void safeUnlink(th);
     } catch { /* ignore */ }
   }
   writeUserVideos(uid, list.filter((v) => v.id !== videoId));
+  return true;
+}
+
+export async function deleteUserVideoAsync(uid: string, videoId: string): Promise<boolean> {
+  const list = listUserVideos(uid);
+  const target = list.find((v) => v.id === videoId);
+  if (!target) return false;
+  const dir = safeUidDir(uid);
+  await Promise.all([
+    safeUnlink(safeFilePath(dir, target.fileName)),
+    target.thumbFileName ? safeUnlink(safeFilePath(dir, target.thumbFileName)) : Promise.resolve(),
+  ]);
+  await writeJsonAtomic(safeFilePath(dir, 'videos.json'), list.filter((v) => v.id !== videoId));
   return true;
 }
 
@@ -591,6 +607,225 @@ export async function synthesizeTtsWav(
   }
 }
 
+function parseFfmpegTimeSec(line: string): number | null {
+  const match = line.match(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/);
+  if (!match) return null;
+  const h = Number(match[1]) || 0;
+  const m = Number(match[2]) || 0;
+  const s = Number(match[3]) || 0;
+  return h * 3600 + m * 60 + s;
+}
+
+function runFfmpegWithProgress(params: {
+  inputPath: string;
+  outputPath: string;
+  expectedDurationSec: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  onProgress?: (pct: number, stage: string) => void;
+}): Promise<void> {
+  const args = [
+    '-y',
+    '-hide_banner',
+    '-loglevel',
+    'info',
+    '-i',
+    params.inputPath,
+    '-vf',
+    'scale=trunc(iw/2)*2:trunc(ih/2)*2',
+    '-c:v',
+    'libx264',
+    '-preset',
+    'veryfast',
+    '-crf',
+    '23',
+    '-pix_fmt',
+    'yuv420p',
+    '-c:a',
+    'aac',
+    '-b:a',
+    '128k',
+    '-ar',
+    '44100',
+    '-movflags',
+    '+faststart',
+    params.outputPath,
+  ];
+
+  return new Promise<void>((resolve, reject) => {
+    const child = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    const stderrTail: string[] = [];
+    let settled = false;
+    const targetDur = Math.max(1, params.expectedDurationSec || 1);
+
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (params.signal) params.signal.removeEventListener('abort', onAbort);
+      if (err) reject(err);
+      else resolve();
+    };
+
+    const killChild = () => {
+      try {
+        if (!child.killed) child.kill('SIGKILL');
+      } catch {
+        // ignore kill race
+      }
+    };
+
+    const onAbort = () => {
+      killChild();
+      finish(new Error('FFmpeg encoding aborted due to timeout or cancellation.'));
+    };
+
+    if (params.signal) {
+      if (params.signal.aborted) {
+        onAbort();
+        return;
+      }
+      params.signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const timer = setTimeout(() => {
+      killChild();
+      finish(new Error('FFmpeg encoding timed out.'));
+    }, params.timeoutMs ?? 120_000);
+    timer.unref?.();
+
+    child.stderr.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      if (stderrTail.length < 24) {
+        stderrTail.push(text.slice(-300));
+      } else {
+        stderrTail.shift();
+        stderrTail.push(text.slice(-300));
+      }
+      const sec = parseFfmpegTimeSec(text);
+      if (sec !== null && params.onProgress) {
+        const ratio = Math.max(0, Math.min(0.99, sec / targetDur));
+        const pct = Math.round(12 + ratio * 78);
+        params.onProgress(pct, `Encoding H.264/AAC MP4 (${Math.round(ratio * 100)}%)...`);
+      }
+    });
+
+    child.stderr.on('error', () => {
+      // avoid unhandled stream error crashes
+    });
+
+    child.once('error', (err) => {
+      finish(new Error(`Could not start FFmpeg encoder: ${err.message}`));
+    });
+
+    child.once('close', (code) => {
+      if (code === 0) {
+        finish();
+      } else {
+        const detail = stderrTail.join(' ').replace(/\s+/g, ' ').trim().slice(-240);
+        finish(new Error(`FFmpeg exited with code ${code ?? 'unknown'}${detail ? `: ${detail}` : ''}`));
+      }
+    });
+  });
+}
+
+/**
+ * Memory-safe, streaming FFmpeg transcode that operates strictly on disk paths.
+ * Never buffers input or output videos in RAM, reports real-time progress,
+ * and deletes temporary input/partial files unconditionally in `finally`.
+ */
+export async function transcodeFileToMp4AndSave(params: {
+  uid: string;
+  inputPath: string;
+  title: string;
+  socialTitle: string;
+  socialCaption: string;
+  hashtags: string[];
+  durationSec: number;
+  language: string;
+  duoName: string;
+  thumbBase64?: string;
+  saveToGallery: boolean;
+  signal?: AbortSignal;
+  onProgress?: (pct: number, stage: string) => void;
+}): Promise<{ record?: Saved3DShortRecord; mp4Path: string; fileName: string; sizeBytes: number }> {
+  const videoId = `s3d_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  const outputFileName = `${videoId}.mp4`;
+  let targetDir = '';
+  let outputPath = '';
+  let succeeded = false;
+
+  try {
+    if (params.saveToGallery) {
+      const clean = params.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+      if (!clean) throw new Error('Invalid user ID.');
+      targetDir = path.resolve(USERS_ROOT, clean, 'shorts3d');
+      if (!targetDir.startsWith(USERS_ROOT + path.sep)) {
+        throw new Error('Blocked unsafe storage path.');
+      }
+      await fs.promises.mkdir(targetDir, { recursive: true });
+      outputPath = safeFilePath(targetDir, outputFileName);
+    } else {
+      outputPath = await createTempMediaPath(`out_${videoId}`, 'mp4');
+    }
+
+    params.onProgress?.(10, 'Starting streaming FFmpeg H.264 encoder...');
+    await runFfmpegWithProgress({
+      inputPath: params.inputPath,
+      outputPath,
+      expectedDurationSec: params.durationSec,
+      timeoutMs: 120_000,
+      signal: params.signal,
+      onProgress: params.onProgress,
+    });
+
+    const stat = await fs.promises.stat(outputPath);
+
+    let thumbFileName: string | undefined;
+    if (params.saveToGallery && params.thumbBase64 && targetDir) {
+      params.onProgress?.(92, 'Saving video thumbnail...');
+      const cleanB64 = params.thumbBase64.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/i, '');
+      if (cleanB64.length > 50 && cleanB64.length < 4_500_000) {
+        thumbFileName = `${videoId}_thumb.jpg`;
+        await writeBase64StreamToFile(cleanB64, safeFilePath(targetDir, thumbFileName), 4 * 1024 * 1024);
+      }
+    }
+
+    if (params.saveToGallery) {
+      params.onProgress?.(96, 'Saving short to gallery metadata...');
+      const record: Saved3DShortRecord = {
+        id: videoId,
+        ownerId: params.uid,
+        title: params.title.trim().slice(0, 120) || '3D Short Video',
+        socialTitle: params.socialTitle.trim().slice(0, 120) || params.title.trim().slice(0, 120),
+        socialCaption: params.socialCaption.trim().slice(0, 1500),
+        hashtags: params.hashtags.slice(0, 20),
+        durationSec: Math.max(1, Math.round(params.durationSec)),
+        language: params.language.slice(0, 40),
+        duoName: params.duoName.slice(0, 80),
+        fileName: outputFileName,
+        thumbFileName,
+        sizeBytes: stat.size,
+        createdAt: new Date().toISOString(),
+        postedChannels: [],
+      };
+      const existing = listUserVideos(params.uid);
+      await writeJsonAtomic(safeFilePath(targetDir, 'videos.json'), [record, ...existing].slice(0, 50));
+      succeeded = true;
+      return { record, mp4Path: outputPath, fileName: outputFileName, sizeBytes: stat.size };
+    }
+
+    succeeded = true;
+    return { mp4Path: outputPath, fileName: outputFileName, sizeBytes: stat.size };
+  } finally {
+    // Always remove temporary input stream file regardless of success or failure
+    await safeUnlink(params.inputPath);
+    if (!succeeded && outputPath) {
+      await safeUnlink(outputPath);
+    }
+  }
+}
+
 export async function transcodeToMp4AndSave(params: {
   uid: string;
   rawVideoBuffer: Buffer;
@@ -604,84 +839,20 @@ export async function transcodeToMp4AndSave(params: {
   duoName: string;
   thumbBase64?: string;
   saveToGallery: boolean;
-}): Promise<{ record?: Saved3DShortRecord; mp4Path: string; mp4Buffer: Buffer; fileName: string }> {
-  const dir = safeUidDir(params.uid);
-  const videoId = `s3d_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-  const inputPath = safeFilePath(dir, `tmp_${videoId}.${params.inputExt}`);
-  const outputFileName = `${videoId}.mp4`;
-  const outputPath = safeFilePath(dir, outputFileName);
-
-  fs.writeFileSync(inputPath, params.rawVideoBuffer);
-
-  try {
-    // Run ffmpeg to guarantee universal H.264 / AAC MP4 with faststart metadata
-    await execFileAsync(
-      'ffmpeg',
-      [
-        '-y',
-        '-i',
-        inputPath,
-        '-vf',
-        'scale=trunc(iw/2)*2:trunc(ih/2)*2',
-        '-c:v',
-        'libx264',
-        '-preset',
-        'veryfast',
-        '-crf',
-        '23',
-        '-pix_fmt',
-        'yuv420p',
-        '-c:a',
-        'aac',
-        '-b:a',
-        '128k',
-        '-ar',
-        '44100',
-        '-movflags',
-        '+faststart',
-        outputPath,
-      ],
-      { timeout: 120_000, maxBuffer: 16 * 1024 * 1024 },
-    );
-  } finally {
-    try {
-      if (fs.existsSync(inputPath)) fs.unlinkSync(inputPath);
-    } catch { /* ignore */ }
-  }
-
-  const stat = fs.statSync(outputPath);
-  const mp4Buffer = fs.readFileSync(outputPath);
-
-  let thumbFileName: string | undefined;
-  if (params.thumbBase64) {
-    const cleanB64 = params.thumbBase64.replace(/^data:image\/[a-zA-Z]+;base64,/, '');
-    if (cleanB64.length > 50 && cleanB64.length < 4_000_000) {
-      thumbFileName = `${videoId}_thumb.jpg`;
-      fs.writeFileSync(safeFilePath(dir, thumbFileName), Buffer.from(cleanB64, 'base64'));
-    }
-  }
-
-  if (params.saveToGallery) {
-    const record: Saved3DShortRecord = {
-      id: videoId,
-      ownerId: params.uid,
-      title: params.title.trim().slice(0, 120) || '3D Short Video',
-      socialTitle: params.socialTitle.trim().slice(0, 120) || params.title.trim().slice(0, 120),
-      socialCaption: params.socialCaption.trim().slice(0, 1500),
-      hashtags: params.hashtags.slice(0, 20),
-      durationSec: Math.max(1, Math.round(params.durationSec)),
-      language: params.language.slice(0, 40),
-      duoName: params.duoName.slice(0, 80),
-      fileName: outputFileName,
-      thumbFileName,
-      sizeBytes: stat.size,
-      createdAt: new Date().toISOString(),
-      postedChannels: [],
-    };
-    const existing = listUserVideos(params.uid);
-    writeUserVideos(params.uid, [record, ...existing].slice(0, 50));
-    return { record, mp4Path: outputPath, mp4Buffer, fileName: outputFileName };
-  }
-
-  return { mp4Path: outputPath, mp4Buffer, fileName: outputFileName };
+}): Promise<{ record?: Saved3DShortRecord; mp4Path: string; fileName: string; sizeBytes: number }> {
+  const tmpInput = await createTempMediaPath('in_buf', params.inputExt);
+  await fs.promises.writeFile(tmpInput, params.rawVideoBuffer);
+  return transcodeFileToMp4AndSave({
+    uid: params.uid,
+    inputPath: tmpInput,
+    title: params.title,
+    socialTitle: params.socialTitle,
+    socialCaption: params.socialCaption,
+    hashtags: params.hashtags,
+    durationSec: params.durationSec,
+    language: params.language,
+    duoName: params.duoName,
+    thumbBase64: params.thumbBase64,
+    saveToGallery: params.saveToGallery,
+  });
 }
